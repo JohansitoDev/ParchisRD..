@@ -27,7 +27,22 @@ data class ParchisRoom(
 data class GameState(
     @SerialName("turn_seat")
     val turnSeat: Int = 0,
+    // Kept to decode rooms created before the two-dice migration.
     val dice: Int? = null,
+    @SerialName("dice_roll")
+    val diceRoll: List<Int>? = null,
+    @SerialName("used_dice")
+    val usedDice: List<Int> = emptyList(),
+    @SerialName("consecutive_doubles")
+    val consecutiveDoubles: Int = 0,
+    @SerialName("bonus_turn")
+    val bonusTurn: Boolean = false,
+    @SerialName("event_message")
+    val eventMessage: String? = null,
+    @SerialName("pieces_by_seat")
+    val piecesBySeat: Map<String, List<Int>> = emptyMap(),
+    @SerialName("winner_seat")
+    val winnerSeat: Int? = null,
 )
 
 @Serializable
@@ -54,4 +69,7 @@ data class RoomSnapshot(
         get() = players.any {
             it.userId == currentUserId && it.seat == room.gameState.turnSeat
         }
+
+    val mySeat: Int?
+        get() = players.firstOrNull { it.userId == currentUserId }?.seat
 }

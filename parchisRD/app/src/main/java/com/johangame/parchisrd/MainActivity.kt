@@ -5,8 +5,11 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -20,13 +23,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -44,8 +50,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -53,19 +62,43 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.johangame.parchisrd.data.SupabaseRepository
+import com.johangame.parchisrd.game.DiceFace
+import com.johangame.parchisrd.game.LocalGameScreen
+import com.johangame.parchisrd.game.ParchisGameBoard
+import com.johangame.parchisrd.model.BoardType
+import com.johangame.parchisrd.model.LocalPlayer
+import com.johangame.parchisrd.model.LocalGameState
+import com.johangame.parchisrd.model.PIECE_FINISHED
 import com.johangame.parchisrd.model.RoomSnapshot
+import com.johangame.parchisrd.model.TRACK_SQUARES
+import com.johangame.parchisrd.model.legalPieceIndices
+import com.johangame.parchisrd.model.newLocalGame
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private val ParchisGreen = Color(0xFF49B765)
-private val ParchisDarkGreen = Color(0xFF278445)
-private val ParchisCream = Color(0xFFFFF8E8)
-private val ParchisInk = Color(0xFF263238)
-private val ParchisOrange = Color(0xFFF39A38)
-private val ParchisBlue = Color(0xFF4598D4)
-private val ParchisRed = Color(0xFFE75F57)
-private val ParchisYellow = Color(0xFFF2C94C)
+internal val ParchisGreen = Color(0xFF49B765)
+internal val ParchisDarkGreen = Color(0xFF278445)
+internal val ParchisCream = Color(0xFFFFF8E8)
+internal val ParchisInk = Color(0xFF263238)
+internal val ParchisOrange = Color(0xFFF39A38)
+internal val ParchisBlue = Color(0xFF4598D4)
+internal val ParchisRed = Color(0xFFE75F57)
+internal val ParchisYellow = Color(0xFFF2C94C)
+
+internal enum class AccountMode {
+    SIGN_IN,
+    SIGN_UP,
+}
+
+private enum class AppRoute {
+    SPLASH,
+    AUTH,
+    HOME,
+    LOCAL_GAME,
+}
 
 class MainActivity : ComponentActivity() {
     private var inviteCode by mutableStateOf<String?>(null)
@@ -73,6 +106,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
         inviteCode = intent.parchisInviteCode()
         setContent {
             ParchisRDApp(initialInviteCode = inviteCode, inviteNonce = inviteNonce)
@@ -100,10 +138,19 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var playerName by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var authMessage by remember { mutableStateOf<String?>(null) }
+    var authLoading by remember { mutableStateOf(false) }
+    var authMode by remember { mutableStateOf(AccountMode.SIGN_IN) }
+    var route by remember { mutableStateOf(AppRoute.SPLASH) }
+    var selectedBoard by remember { mutableStateOf(BoardType.CLASSIC) }
+    var localGame by remember { mutableStateOf<LocalGameState?>(null) }
     var joinCode by remember { mutableStateOf("") }
     var room by remember { mutableStateOf<RoomSnapshot?>(null) }
     var loading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var pendingInviteCode by remember { mutableStateOf(initialInviteCode) }
 
     fun runRoomAction(action: suspend () -> RoomSnapshot) {
         scope.launch {
@@ -121,10 +168,50 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
         }
     }
 
+    fun runAuthAction(
+        name: String,
+        action: suspend () -> Boolean,
+        confirmationMessage: String? = null,
+    ) {
+        scope.launch {
+            authLoading = true
+            authMessage = null
+            try {
+                if (action()) {
+                    playerName = name.trim().take(20).ifBlank { "Jugador" }
+                    password = ""
+                    route = AppRoute.HOME
+                } else {
+                    authMessage = confirmationMessage
+                        ?: "No se pudo completar el acceso. Inténtalo de nuevo."
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                authMessage = error.message ?: "No se pudo iniciar sesión."
+            } finally {
+                authLoading = false
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        delay(1_200)
+        route = AppRoute.AUTH
+    }
+
     LaunchedEffect(inviteNonce) {
-        val code = initialInviteCode ?: return@LaunchedEffect
+        if (inviteNonce > 0) pendingInviteCode = initialInviteCode
+    }
+
+    LaunchedEffect(route, pendingInviteCode, room?.room?.id) {
+        if (route != AppRoute.HOME || pendingInviteCode == null || room != null) {
+            return@LaunchedEffect
+        }
+        val code = pendingInviteCode ?: return@LaunchedEffect
+        pendingInviteCode = null
         runRoomAction {
-            repository.joinRoom(code, playerName.ifBlank { "Jugador" })
+            repository.joinRoom(code, playerName.ifBlank { "Invitado" })
         }
     }
 
@@ -152,19 +239,71 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
         ),
     ) {
         Surface(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
             color = ParchisCream,
         ) {
             val currentRoom = room
             when {
-                loading && currentRoom == null -> LoadingScreen()
+                route == AppRoute.SPLASH -> WelcomeSplashScreen()
+                route == AppRoute.AUTH -> AuthScreen(
+                    mode = authMode,
+                    email = email,
+                    onEmailChange = { email = it },
+                    password = password,
+                    onPasswordChange = { password = it },
+                    loading = authLoading,
+                    message = authMessage,
+                    onModeChange = {
+                        authMode = it
+                        authMessage = null
+                    },
+                    onSignIn = {
+                        val displayName = email.substringBefore("@").ifBlank { "Jugador" }
+                        runAuthAction(name = displayName, action = {
+                            repository.signInWithEmail(email, password)
+                            true
+                        })
+                    },
+                    onSignUp = {
+                        val displayName = email.substringBefore("@").ifBlank { "Jugador" }
+                        runAuthAction(
+                            name = displayName,
+                            action = {
+                                repository.signUpWithEmail(email, password)
+                            },
+                            confirmationMessage = "Cuenta creada. Confirma tu correo y luego inicia sesión.",
+                        )
+                    },
+                    onGuest = {
+                        playerName = "Invitado"
+                        authMessage = null
+                        route = AppRoute.HOME
+                    },
+                )
+                localGame != null -> LocalGameScreen(
+                    state = checkNotNull(localGame),
+                    onStateChange = { localGame = it },
+                    onExit = {
+                        localGame = null
+                        route = AppRoute.HOME
+                    },
+                )
                 currentRoom == null -> HomeScreen(
                     playerName = playerName,
                     onPlayerNameChange = { playerName = it },
+                    selectedBoard = selectedBoard,
+                    onBoardSelect = { selectedBoard = it },
                     joinCode = joinCode,
                     onJoinCodeChange = { joinCode = it.uppercase() },
                     loading = loading,
                     errorMessage = errorMessage,
+                    onStartLocalGame = {
+                        localGame = newLocalGame(playerName, selectedBoard)
+                        route = AppRoute.LOCAL_GAME
+                    },
                     onCreateRoom = {
                         runRoomAction {
                             repository.createRoom(playerName.ifBlank { "Jugador" })
@@ -179,11 +318,17 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
                         }
                     },
                 )
-                currentRoom.room.status == "playing" -> GameScreen(
+                currentRoom.room.status == "playing" ||
+                    currentRoom.room.status == "finished" -> GameScreen(
                     room = currentRoom,
                     loading = loading,
                     errorMessage = errorMessage,
                     onShare = { shareInvite(context, currentRoom.room.inviteCode) },
+                    onMovePiece = { pieceIndex, dieIndex ->
+                        runRoomAction {
+                            repository.movePiece(currentRoom.room.id, pieceIndex, dieIndex)
+                        }
+                    },
                     onRoll = {
                         runRoomAction {
                             repository.rollDice(currentRoom.room.id)
@@ -194,6 +339,7 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
                             repository.finishTurn(currentRoom.room.id)
                         }
                     },
+                    onLeave = { room = null },
                 )
                 else -> LobbyScreen(
                     room = currentRoom,
@@ -216,67 +362,328 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
 private fun HomeScreen(
     playerName: String,
     onPlayerNameChange: (String) -> Unit,
+    selectedBoard: BoardType,
+    onBoardSelect: (BoardType) -> Unit,
     joinCode: String,
     onJoinCodeChange: (String) -> Unit,
     loading: Boolean,
     errorMessage: String?,
+    onStartLocalGame: () -> Unit,
     onCreateRoom: () -> Unit,
     onJoinRoom: () -> Unit,
 ) {
+    var showFriends by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spacer(Modifier.height(20.dp))
-        Text("PARCHÍSRD", fontSize = 34.sp, fontWeight = FontWeight.Black, color = ParchisDarkGreen)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "PARCHÍSRD",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.8.sp,
+                    color = ParchisDarkGreen,
+                )
+                Text(
+                    "¡Hola, ${playerName.ifBlank { "Jugador" }}!",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ParchisInk,
+                )
+            }
+            Surface(
+                modifier = Modifier.size(48.dp),
+                shape = CircleShape,
+                color = ParchisYellow,
+                shadowElevation = 3.dp,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        playerName.firstOrNull()?.uppercase() ?: "J",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                        color = ParchisInk,
+                    )
+                }
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+            color = Color.White,
+            shadowElevation = 4.dp,
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                ParchisBoardPreview(Modifier.size(170.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    BoardChoicePill(
+                        text = "Clásico",
+                        emoji = "🏁",
+                        selected = selectedBoard == BoardType.CLASSIC,
+                        color = ParchisGreen,
+                        onSelect = { onBoardSelect(BoardType.CLASSIC) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    BoardChoicePill(
+                        text = "Ruta sorpresa",
+                        emoji = "✨",
+                        selected = selectedBoard == BoardType.SURPRISE,
+                        color = ParchisOrange,
+                        onSelect = { onBoardSelect(BoardType.SURPRISE) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
         Text(
-            "Juega con tu gente, dondequiera que esté.",
-            fontSize = 17.sp,
-            textAlign = TextAlign.Center,
-            color = ParchisInk,
+            "ELIGE CÓMO JUGAR",
+            modifier = Modifier.fillMaxWidth(),
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 13.sp,
+            color = ParchisDarkGreen,
         )
-        ParchisBoardPreview(Modifier.fillMaxWidth().weight(1f))
+
         OutlinedTextField(
             value = playerName,
             onValueChange = { onPlayerNameChange(it.take(20)) },
-            label = { Text("Tu nombre") },
+            label = { Text("Nombre para la partida") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
         )
-        PlayfulButton(
-            text = if (loading) "Creando sala..." else "Crear una sala",
-            onClick = onCreateRoom,
-            enabled = !loading,
+
+        Row(
             modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = joinCode,
-            onValueChange = { onJoinCodeChange(it.take(8)) },
-            label = { Text("Código de invitación") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-        )
-        PlayfulButton(
-            text = if (loading) "Entrando..." else "Unirme a una partida",
-            onClick = onJoinRoom,
-            enabled = !loading && joinCode.isNotBlank(),
-            modifier = Modifier.fillMaxWidth(),
-            color = ParchisOrange,
-        )
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            GameModeCard(
+                emoji = "🤖",
+                title = "Contra bots",
+                subtitle = "Partida rápida",
+                color = ParchisGreen,
+                onClick = onStartLocalGame,
+                modifier = Modifier.weight(1f),
+            )
+            GameModeCard(
+                emoji = "🌐",
+                title = "Con amigos",
+                subtitle = if (showFriends) "Cerrar opciones" else "Sala online",
+                color = ParchisBlue,
+                onClick = { showFriends = !showFriends },
+                enabled = !loading,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        if (showFriends) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(22.dp),
+                color = Color.White,
+                shadowElevation = 2.dp,
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    PlayfulButton(
+                        text = if (loading) "Creando sala..." else "Crear sala e invitar",
+                        onClick = onCreateRoom,
+                        enabled = !loading,
+                        modifier = Modifier.fillMaxWidth(),
+                        color = ParchisOrange,
+                    )
+                    OutlinedTextField(
+                        value = joinCode,
+                        onValueChange = { onJoinCodeChange(it.take(8)) },
+                        label = { Text("Código de invitación") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                    )
+                    PlayfulButton(
+                        text = if (loading) "Entrando..." else "Unirme a una partida",
+                        onClick = onJoinRoom,
+                        enabled = !loading && joinCode.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
         if (loading) CircularProgressIndicator(color = ParchisGreen)
         errorMessage?.let { ErrorText(it) }
-        Text(
-            "Entras como invitado; no hace falta crear una cuenta.",
-            fontSize = 13.sp,
-            color = ParchisInk.copy(alpha = 0.7f),
-            textAlign = TextAlign.Center,
-        )
+    }
+}
+
+@Composable
+private fun BoardChoicePill(
+    text: String,
+    emoji: String,
+    selected: Boolean,
+    color: Color,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .height(40.dp)
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) color else ParchisInk.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(14.dp),
+            )
+            .clickable(onClick = onSelect),
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) color.copy(alpha = 0.12f) else Color.White,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Text(emoji, fontSize = 17.sp)
+            Spacer(Modifier.size(6.dp))
+            Text(
+                text,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                color = if (selected) color else ParchisInk,
+            )
+        }
+    }
+}
+
+@Composable
+private fun GameModeCard(
+    emoji: String,
+    title: String,
+    subtitle: String,
+    color: Color,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.97f else 1f,
+        label = "game-mode-scale",
+    )
+    Surface(
+        modifier = modifier
+            .height(82.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .border(
+                width = 1.dp,
+                color = color.copy(alpha = 0.24f),
+                shape = RoundedCornerShape(18.dp),
+            )
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
+        shape = RoundedCornerShape(18.dp),
+        color = Color.White,
+        shadowElevation = 2.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(color.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(emoji, fontSize = 22.sp)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    title,
+                    color = if (enabled) ParchisInk else ParchisInk.copy(alpha = 0.5f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                )
+                Text(
+                    subtitle,
+                    color = ParchisInk.copy(alpha = if (enabled) 0.64f else 0.4f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                "›",
+                color = color,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BoardChoiceCard(
+    board: BoardType,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val accent = if (board == BoardType.CLASSIC) ParchisGreen else ParchisOrange
+    Surface(
+        modifier = modifier
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) accent else ParchisInk.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(20.dp),
+            )
+            .clickable(onClick = onSelect),
+        shape = RoundedCornerShape(20.dp),
+        color = if (selected) Color(0xFFE7F7EA) else Color.White,
+        shadowElevation = if (selected) 5.dp else 2.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(if (board == BoardType.CLASSIC) "🏁" else "✨", fontSize = 23.sp)
+            Text(board.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ParchisInk)
+            Text(
+                board.description,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                color = ParchisInk.copy(alpha = 0.75f),
+            )
+        }
     }
 }
 
@@ -298,9 +705,9 @@ private fun LobbyScreen(
     ) {
         Text("Sala de parchís", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = ParchisDarkGreen)
         Text("Código: ${room.room.inviteCode}", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Text("Comparte el enlace para invitar hasta 3 personas más.")
+        Text("Comparte el código con una persona para jugar 1 contra 1.")
         PlayfulButton("Invitar por WhatsApp o enlace", onShare, modifier = Modifier.fillMaxWidth())
-        Text("Jugadores (${room.players.size}/4)", fontWeight = FontWeight.Bold, fontSize = 19.sp)
+        Text("Jugadores (${room.players.size}/2)", fontWeight = FontWeight.Bold, fontSize = 19.sp)
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -313,11 +720,11 @@ private fun LobbyScreen(
             PlayfulButton(
                 text = if (loading) "Preparando..." else "Empezar partida",
                 onClick = onStart,
-                enabled = !loading && room.players.size >= 2,
+                enabled = !loading && room.players.size == 2,
                 modifier = Modifier.fillMaxWidth(),
             )
             if (room.players.size < 2) {
-                Text("Necesitas al menos 2 jugadores para empezar.", fontSize = 14.sp)
+                Text("Espera a que se una otra persona para empezar.", fontSize = 14.sp)
             }
         } else {
             Text("Esperando a que quien creó la sala inicie la partida.")
@@ -338,62 +745,265 @@ private fun GameScreen(
     loading: Boolean,
     errorMessage: String?,
     onShare: () -> Unit,
+    onMovePiece: (Int, Int) -> Unit,
     onRoll: () -> Unit,
     onFinishTurn: () -> Unit,
+    onLeave: () -> Unit,
 ) {
-    val state = room.room.gameState
+    val roomState = room.room.gameState
+    var selectedDieIndex by remember(room.room.id, roomState.diceRoll, roomState.usedDice) {
+        mutableStateOf(0)
+    }
+    val players = room.players.sortedBy { it.seat }.map { player ->
+        LocalPlayer(
+            seat = player.seat,
+            name = player.playerName,
+            isBot = false,
+            pieces = roomState.piecesBySeat[player.seat.toString()] ?: List(4) { -1 },
+        )
+    }
+    val boardState = LocalGameState(
+        board = BoardType.CLASSIC,
+        players = players,
+        currentSeat = roomState.turnSeat,
+        diceRoll = roomState.diceRoll,
+        usedDice = roomState.usedDice.toSet(),
+        consecutiveDoubles = roomState.consecutiveDoubles,
+        bonusTurn = roomState.bonusTurn,
+        winnerSeat = roomState.winnerSeat,
+    )
+    val mySeat = room.mySeat
+    val playableDice = roomState.diceRoll?.indices
+        ?.filter { legalPieceIndices(boardState, it).isNotEmpty() }
+        ?.toSet()
+        .orEmpty()
+    val selectableDice = if (room.isMyTurn) playableDice else emptySet()
+    val activeDieIndex = selectedDieIndex.takeIf { it in playableDice } ?: playableDice.firstOrNull()
+    val legalMoves = if (room.isMyTurn) {
+        activeDieIndex?.let { legalPieceIndices(boardState, it) }.orEmpty()
+    } else emptyList()
+    val isRolling = loading && room.isMyTurn && roomState.diceRoll == null
+    val myPlayer = players.firstOrNull { it.seat == mySeat }
+    val opponent = players.firstOrNull { it.seat != mySeat }
+    val winner = players.firstOrNull { it.seat == roomState.winnerSeat }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .verticalScroll(rememberScrollState())
+            .background(ParchisCream)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("PARCHÍSRD", fontSize = 24.sp, fontWeight = FontWeight.Black, color = ParchisDarkGreen)
-        Text("Sala ${room.room.inviteCode} · ${room.players.size} jugadores", fontSize = 14.sp)
-        ParchisBoardPreview(Modifier.fillMaxWidth().weight(1f))
-        val activePlayer = room.currentPlayer?.playerName ?: "Jugador"
-        Text(
-            if (room.isMyTurn) "¡Te toca, ${room.players.firstOrNull { it.userId == room.currentUserId }?.playerName ?: "Jugador"}!"
-            else "Turno de $activePlayer",
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
-            if (state.dice == null) "Dado: —" else "Salió: ${state.dice}",
-            fontSize = 24.sp,
-            fontWeight = FontWeight.Black,
-            color = ParchisOrange,
-        )
-        if (state.dice == null) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             PlayfulButton(
-                text = if (loading) "Tirando..." else "Tirar el dado",
+                text = "←",
+                onClick = onLeave,
+                modifier = Modifier.size(width = 48.dp, height = 58.dp),
+                color = ParchisBlue,
+            )
+            Spacer(Modifier.size(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "PARCHÍSRD · 1 VS 1",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Black,
+                    color = ParchisDarkGreen,
+                )
+                Text("Sala ${room.room.inviteCode}", fontSize = 12.sp)
+            }
+        }
+
+        opponent?.let { player ->
+            PlayerTurnCard(
+                player = player,
+                isCurrent = player.seat == roomState.turnSeat,
+                diceRoll = roomState.diceRoll.takeIf { player.seat == roomState.turnSeat },
+                usedDice = roomState.usedDice.toSet(),
+                selectedDieIndex = activeDieIndex,
+                selectableDice = selectableDice,
+                isRolling = isRolling,
+                onSelectDie = { selectedDieIndex = it },
+            )
+        }
+
+        ParchisGameBoard(
+            state = boardState,
+            interactiveSeat = mySeat.takeIf {
+                room.isMyTurn && activeDieIndex != null && !loading
+            },
+            clickablePieces = legalMoves.takeIf { !loading }.orEmpty(),
+            onPieceTap = { pieceIndex ->
+                activeDieIndex?.let { dieIndex -> onMovePiece(pieceIndex, dieIndex) }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        roomState.eventMessage?.let { message ->
+            Text(
+                message,
+                modifier = Modifier.fillMaxWidth(),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = ParchisOrange,
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        myPlayer?.let { player ->
+            PlayerTurnCard(
+                player = player,
+                isCurrent = player.seat == roomState.turnSeat,
+                diceRoll = roomState.diceRoll.takeIf { player.seat == roomState.turnSeat },
+                usedDice = roomState.usedDice.toSet(),
+                selectedDieIndex = activeDieIndex,
+                selectableDice = selectableDice,
+                isRolling = isRolling,
+                onSelectDie = { selectedDieIndex = it },
+            )
+        }
+
+        when {
+            winner != null -> Text(
+                "¡${winner.name} ganó la partida!",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Black,
+                color = ParchisDarkGreen,
+                textAlign = TextAlign.Center,
+            )
+            room.isMyTurn && roomState.diceRoll == null -> Text(
+                "Tu turno: tira los dos dados.",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = ParchisDarkGreen,
+            )
+            room.isMyTurn && legalMoves.isEmpty() -> Text(
+                "No tienes movimientos posibles.",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = ParchisOrange,
+            )
+            room.isMyTurn -> Text(
+                "Salieron ${roomState.diceRoll?.get(0)} y ${roomState.diceRoll?.get(1)}. " +
+                    "Elige un dado y una ficha.",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = ParchisDarkGreen,
+                textAlign = TextAlign.Center,
+            )
+            else -> Text(
+                "Turno de ${room.currentPlayer?.playerName ?: "la otra persona"}…",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = ParchisInk,
+            )
+        }
+
+        if (winner == null && room.isMyTurn && roomState.diceRoll == null) {
+            PlayfulButton(
+                text = if (loading) "Tirando los dados..." else "🎲 Tirar dos dados",
                 onClick = onRoll,
-                enabled = room.isMyTurn && !loading,
+                enabled = !loading,
                 modifier = Modifier.fillMaxWidth(),
             )
-        } else {
+        } else if (winner == null && room.isMyTurn &&
+            roomState.diceRoll != null && legalMoves.isEmpty()
+        ) {
             PlayfulButton(
-                text = if (loading) "Cambiando turno..." else "Terminar turno",
+                text = if (loading) "Pasando..." else "Pasar turno",
                 onClick = onFinishTurn,
-                enabled = room.isMyTurn && !loading,
+                enabled = !loading,
                 modifier = Modifier.fillMaxWidth(),
                 color = ParchisOrange,
             )
         }
+
         PlayfulButton(
             text = "Invitar a alguien",
             onClick = onShare,
+            enabled = !loading,
             modifier = Modifier.fillMaxWidth(),
             color = ParchisBlue,
         )
-        Text(
-            "Primera etapa: salas en vivo y turnos compartidos. El movimiento de fichas y las reglas completas se añadirán después.",
-            fontSize = 12.sp,
-            textAlign = TextAlign.Center,
-            color = ParchisInk.copy(alpha = 0.7f),
-        )
         errorMessage?.let { ErrorText(it) }
+    }
+}
+
+@Composable
+private fun PlayerTurnCard(
+    player: LocalPlayer,
+    isCurrent: Boolean,
+    diceRoll: List<Int>?,
+    usedDice: Set<Int>,
+    selectedDieIndex: Int?,
+    selectableDice: Set<Int>,
+    isRolling: Boolean,
+    onSelectDie: (Int) -> Unit,
+) {
+    val playerColor = listOf(ParchisRed, ParchisGreen, ParchisYellow, ParchisBlue)
+        .getOrElse(player.seat) { ParchisGreen }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = if (isCurrent) playerColor.copy(alpha = 0.14f) else Color.White,
+        shape = RoundedCornerShape(18.dp),
+        shadowElevation = if (isCurrent) 4.dp else 1.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(playerColor),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    player.name.firstOrNull()?.uppercase() ?: "J",
+                    color = Color.White,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 16.sp,
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    player.name,
+                    color = ParchisInk,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Text(
+                    "${player.pieces.count { it == PIECE_FINISHED }}/4 fichas en meta" +
+                        if (isCurrent) " · su turno" else "",
+                    color = ParchisInk.copy(alpha = 0.68f),
+                    fontSize = 11.sp,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                (0..1).forEach { dieIndex ->
+                    DiceFace(
+                        value = diceRoll?.getOrNull(dieIndex),
+                        isTurn = isCurrent,
+                        selected = isCurrent && selectedDieIndex == dieIndex,
+                        used = dieIndex in usedDice,
+                        isRolling = isCurrent && isRolling,
+                        size = 28.dp,
+                        onClick = if (isCurrent && dieIndex in selectableDice) {
+                            { onSelectDie(dieIndex) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -433,79 +1043,166 @@ private fun ParchisBoardPreview(modifier: Modifier = Modifier) {
             .background(Color.White)
             .padding(8.dp),
     ) {
-        val cell = size.width / 15f
-        val board = Color(0xFFF4F0E7)
-        val track = Color(0xFFFFFFFF)
-        drawRect(board)
-
-        for (row in 0 until 15) {
-            for (column in 0 until 15) {
-                if (row in 6..8 || column in 6..8) {
-                    drawRect(
-                        color = track,
-                        topLeft = androidx.compose.ui.geometry.Offset(column * cell, row * cell),
-                        size = androidx.compose.ui.geometry.Size(cell, cell),
-                    )
-                    drawRect(
-                        color = Color(0xFFE1DED5),
-                        topLeft = androidx.compose.ui.geometry.Offset(column * cell, row * cell),
-                        size = androidx.compose.ui.geometry.Size(cell, cell),
-                        style = Stroke(width = 1f),
-                    )
-                }
-            }
-        }
-
-        val homes = listOf(
-            Triple(0f, 0f, ParchisRed),
-            Triple(9f, 0f, ParchisGreen),
-            Triple(0f, 9f, ParchisYellow),
-            Triple(9f, 9f, ParchisBlue),
+        val side = size.minDimension
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val palette = listOf(ParchisRed, ParchisGreen, ParchisYellow, ParchisBlue)
+        val homeCenters = listOf(
+            Offset(size.width * 0.13f, size.height * 0.13f),
+            Offset(size.width * 0.87f, size.height * 0.13f),
+            Offset(size.width * 0.87f, size.height * 0.87f),
+            Offset(size.width * 0.13f, size.height * 0.87f),
         )
-        homes.forEach { (column, row, color) ->
+        val pieceOffsetsPreview = listOf(
+            Offset(-1f, -1f),
+            Offset(1f, -1f),
+            Offset(-1f, 1f),
+            Offset(1f, 1f),
+        )
+        val cornerRadius = androidx.compose.ui.geometry.CornerRadius(side * 0.055f)
+        drawRoundRect(
+            color = Color(0x18000000),
+            topLeft = Offset(side * 0.025f, side * 0.035f),
+            size = Size(size.width - side * 0.05f, size.height - side * 0.05f),
+            cornerRadius = cornerRadius,
+        )
+        drawRoundRect(
+            brush = Brush.linearGradient(
+                colors = listOf(Color(0xFFFFFEFA), Color(0xFFF4F0E7)),
+                start = Offset.Zero,
+                end = Offset(size.width, size.height),
+            ),
+            topLeft = Offset(side * 0.02f, side * 0.02f),
+            size = Size(size.width - side * 0.04f, size.height - side * 0.04f),
+            cornerRadius = cornerRadius,
+        )
+        homeCenters.forEachIndexed { seat, home ->
+            val homeSize = side * 0.17f
+            val rectTopLeft = Offset(home.x - homeSize / 2f, home.y - homeSize / 2f)
             drawRoundRect(
-                color = color.copy(alpha = 0.23f),
-                topLeft = androidx.compose.ui.geometry.Offset(column * cell, row * cell),
-                size = androidx.compose.ui.geometry.Size(cell * 6f, cell * 6f),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(cell * 0.6f),
+                color = Color(0x22000000),
+                topLeft = Offset(rectTopLeft.x, rectTopLeft.y + side * 0.01f),
+                size = Size(homeSize, homeSize),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(side * 0.035f),
             )
-            val centers = listOf(
-                androidx.compose.ui.geometry.Offset((column + 2f) * cell, (row + 2f) * cell),
-                androidx.compose.ui.geometry.Offset((column + 4f) * cell, (row + 2f) * cell),
-                androidx.compose.ui.geometry.Offset((column + 2f) * cell, (row + 4f) * cell),
-                androidx.compose.ui.geometry.Offset((column + 4f) * cell, (row + 4f) * cell),
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color(
+                            red = (palette[seat].red * 1.65f).coerceAtMost(1f),
+                            green = (palette[seat].green * 1.65f).coerceAtMost(1f),
+                            blue = (palette[seat].blue * 1.65f).coerceAtMost(1f),
+                        ),
+                        palette[seat],
+                    ),
+                    start = rectTopLeft,
+                    end = Offset(rectTopLeft.x + homeSize, rectTopLeft.y + homeSize),
+                ),
+                topLeft = rectTopLeft,
+                size = Size(homeSize, homeSize),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(side * 0.035f),
             )
-            centers.forEach { center ->
-                drawCircle(Color.White, radius = cell * 0.58f, center = center)
-                drawCircle(color, radius = cell * 0.37f, center = center)
+            val traySize = homeSize * 0.72f
+            drawRoundRect(
+                color = Color(0xFFF8F5EC),
+                topLeft = Offset(home.x - traySize / 2f, home.y - traySize / 2f),
+                size = Size(traySize, traySize),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(side * 0.022f),
+            )
+            pieceOffsetsPreview.forEach { pieceOffset ->
+                val token = home + pieceOffset * (side * 0.018f)
+                drawCircle(Color(0x28000000), radius = side * 0.015f, center = Offset(token.x, token.y + side * 0.006f))
+                drawCircle(Color.White, radius = side * 0.014f, center = token)
+                drawCircle(palette[seat], radius = side * 0.011f, center = token)
+                drawCircle(
+                    Color.White.copy(alpha = 0.85f),
+                    radius = side * 0.0025f,
+                    center = Offset(token.x - side * 0.003f, token.y - side * 0.003f),
+                )
             }
         }
 
-        val center = androidx.compose.ui.geometry.Offset(7.5f * cell, 7.5f * cell)
-        val triangleSize = 1.5f * cell
-        val triangles = listOf(
-            Triple(ParchisRed, center, androidx.compose.ui.geometry.Offset(center.x, center.y - triangleSize)),
-            Triple(ParchisGreen, center, androidx.compose.ui.geometry.Offset(center.x + triangleSize, center.y)),
-            Triple(ParchisBlue, center, androidx.compose.ui.geometry.Offset(center.x, center.y + triangleSize)),
-            Triple(ParchisYellow, center, androidx.compose.ui.geometry.Offset(center.x - triangleSize, center.y)),
-        )
-        triangles.forEach { (color, origin, tip) ->
-            val path = Path().apply {
-                moveTo(origin.x, origin.y)
-                lineTo(tip.x, tip.y)
-                lineTo(
-                    (origin.x + tip.x) / 2f + (tip.y - origin.y) * 0.45f,
-                    (origin.y + tip.y) / 2f - (tip.x - origin.x) * 0.45f,
+        val inset = side * 0.24f
+        val span = side * 0.52f
+        val cellSide = side * 0.52f / 17f * 0.86f
+        fun pointOnTrack(square: Int): Offset {
+            val rotatedSquare = (square + 8) % TRACK_SQUARES
+            val fraction = (rotatedSquare % 17) / 17f
+            return when (rotatedSquare / 17) {
+                0 -> Offset(inset + span * fraction, inset)
+                1 -> Offset(size.width - inset, inset + span * fraction)
+                2 -> Offset(size.width - inset - span * fraction, size.height - inset)
+                else -> Offset(inset, size.height - inset - span * fraction)
+            }
+        }
+        palette.indices.forEach { seat ->
+            val start = pointOnTrack(seat * 17)
+            repeat(7) { laneIndex ->
+                val progress = (laneIndex + 1) / 8f
+                val point = Offset(
+                    start.x + (center.x - start.x) * progress,
+                    start.y + (center.y - start.y) * progress,
                 )
+                drawRoundRect(
+                    color = palette[seat].copy(alpha = 0.42f),
+                    topLeft = Offset(point.x - cellSide / 2f, point.y - cellSide / 2f),
+                    size = Size(cellSide, cellSide),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(cellSide * 0.12f),
+                )
+            }
+        }
+        val safeSquaresPreview = setOf(0, 8, 17, 25, 34, 42, 51, 59)
+        repeat(68) { square ->
+            val point = pointOnTrack(square)
+            val isSafe = square in safeSquaresPreview
+            val startSeat = (0..3).firstOrNull { it * 17 == square }
+            val tileColor = when {
+                startSeat != null -> palette[startSeat]
+                isSafe -> Color(0xFFBFE4C1)
+                else -> Color.White
+            }
+            val topLeft = Offset(point.x - cellSide / 2f, point.y - cellSide / 2f)
+            drawRoundRect(
+                color = Color(0x1C000000),
+                topLeft = Offset(topLeft.x, topLeft.y + side * 0.003f),
+                size = Size(cellSide, cellSide),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(cellSide * 0.12f),
+            )
+            drawRoundRect(
+                color = Color(0xFFD9D4C9),
+                topLeft = topLeft,
+                size = Size(cellSide, cellSide),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(cellSide * 0.12f),
+            )
+            drawRoundRect(
+                color = tileColor,
+                topLeft = Offset(point.x - cellSide * 0.43f, point.y - cellSide * 0.43f),
+                size = Size(cellSide * 0.86f, cellSide * 0.86f),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(cellSide * 0.12f),
+            )
+        }
+
+        val goalHalf = side * 0.033f
+        val goalTriangles = listOf(
+            Triple(ParchisRed, Offset(center.x, center.y - goalHalf), Offset(center.x - goalHalf, center.y)),
+            Triple(ParchisGreen, Offset(center.x + goalHalf, center.y), Offset(center.x, center.y - goalHalf)),
+            Triple(ParchisYellow, Offset(center.x, center.y + goalHalf), Offset(center.x + goalHalf, center.y)),
+            Triple(ParchisBlue, Offset(center.x - goalHalf, center.y), Offset(center.x, center.y + goalHalf)),
+        )
+        goalTriangles.forEach { (color, first, second) ->
+            val path = Path().apply {
+                moveTo(center.x, center.y)
+                lineTo(first.x, first.y)
+                lineTo(second.x, second.y)
                 close()
             }
             drawPath(path, color)
         }
+        drawCircle(Color.White, side * 0.018f, center)
     }
 }
 
 @Composable
-private fun PlayfulButton(
+internal fun PlayfulButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -515,32 +1212,84 @@ private fun PlayfulButton(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.97f else 1f,
+        targetValue = if (pressed) 0.98f else 1f,
         label = "button-press",
     )
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        interactionSource = interactionSource,
+    val faceColor = if (enabled) color else color.copy(alpha = 0.48f)
+    val pressOffset by animateDpAsState(
+        targetValue = if (pressed && enabled) 5.dp else 0.dp,
+        label = "button-depth",
+    )
+    val shape = RoundedCornerShape(20.dp)
+
+    Box(
         modifier = modifier
-            .height(56.dp)
+            .height(62.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
-            },
-        shape = RoundedCornerShape(20.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = color,
-            disabledContainerColor = color.copy(alpha = 0.45f),
-        ),
-        elevation = ButtonDefaults.buttonElevation(
-            defaultElevation = 5.dp,
-            pressedElevation = 1.dp,
-        ),
+            }
+            .clip(shape)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        Text(text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp)
+                .align(Alignment.TopCenter)
+                .offset(y = 5.dp)
+                .clip(shape)
+                .background(shadeColor(faceColor, 0.68f)),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp)
+                .align(Alignment.TopCenter)
+                .offset(y = pressOffset)
+                .clip(shape)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            shadeColor(faceColor, 1.12f),
+                            faceColor,
+                            shadeColor(faceColor, 0.94f),
+                        ),
+                    ),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.52f)
+                    .height(2.dp)
+                    .align(Alignment.TopCenter)
+                    .padding(top = 1.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = if (enabled) 0.24f else 0.12f)),
+            )
+            Text(
+                text,
+                color = Color.White,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 16.sp,
+            )
+        }
     }
 }
+
+private fun shadeColor(color: Color, amount: Float): Color = Color(
+    red = (color.red * amount).coerceIn(0f, 1f),
+    green = (color.green * amount).coerceIn(0f, 1f),
+    blue = (color.blue * amount).coerceIn(0f, 1f),
+    alpha = color.alpha,
+)
 
 @Composable
 private fun ErrorText(message: String) {

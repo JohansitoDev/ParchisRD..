@@ -7,6 +7,7 @@ import com.johangame.parchisrd.model.RoomPlayer
 import com.johangame.parchisrd.model.RoomSnapshot
 import io.github.jan.supabase.auth.Auth
 import io.github.jan.supabase.auth.auth
+import io.github.jan.supabase.auth.providers.builtin.Email
 import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.postgrest.Postgrest
 import io.github.jan.supabase.postgrest.from
@@ -50,6 +51,25 @@ class SupabaseRepository {
         return loadRoom(access.roomId)
     }
 
+    suspend fun signInWithEmail(email: String, password: String) {
+        client.auth.signInWith(Email) {
+            this.email = email.trim()
+            this.password = password
+        }
+    }
+
+    suspend fun signUpWithEmail(email: String, password: String): Boolean {
+        client.auth.signUpWith(Email) {
+            this.email = email.trim()
+            this.password = password
+        }
+        return client.auth.currentUserOrNull() != null
+    }
+
+    suspend fun continueAsGuest() {
+        ensureGuestSession()
+    }
+
     suspend fun joinRoom(inviteCode: String, playerName: String): RoomSnapshot {
         ensureGuestSession()
         val access = client.postgrest.rpc(
@@ -85,6 +105,15 @@ class SupabaseRepository {
         client.postgrest.rpc(
             function = "finish_parchis_turn",
             parameters = RoomIdParameters(roomId),
+        )
+        return loadRoom(roomId)
+    }
+
+    suspend fun movePiece(roomId: String, pieceIndex: Int, dieIndex: Int): RoomSnapshot {
+        ensureGuestSession()
+        client.postgrest.rpc(
+            function = "move_parchis_piece",
+            parameters = MovePieceParameters(roomId, pieceIndex, dieIndex),
         )
         return loadRoom(roomId)
     }
@@ -161,5 +190,15 @@ class SupabaseRepository {
     private data class RoomIdParameters(
         @SerialName("p_room_id")
         val roomId: String,
+    )
+
+    @Serializable
+    private data class MovePieceParameters(
+        @SerialName("p_room_id")
+        val roomId: String,
+        @SerialName("p_piece_index")
+        val pieceIndex: Int,
+        @SerialName("p_die_index")
+        val dieIndex: Int,
     )
 }
