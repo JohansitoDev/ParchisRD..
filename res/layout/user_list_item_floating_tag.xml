@@ -1,3 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<com.uptodown.core.view.UptodownTextView android:textColor="@color/light_grey" style="@style/TextViewWishlistItemFloatingCategory"
-  xmlns:android="http://schemas.android.com/apk/res/android" />
