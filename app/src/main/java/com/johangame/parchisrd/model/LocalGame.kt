@@ -19,6 +19,8 @@ data class LocalPlayer(
     val name: String,
     val isBot: Boolean,
     val pieces: List<Int>,
+    val avatarKey: String = "🎲",
+    val avatarUrl: String? = null,
 )
 
 data class LocalGameState(
@@ -51,7 +53,12 @@ const val PIECE_FINISHED = TRACK_SQUARES + 7
 private val startSquares = listOf(0, 17, 34, 51)
 private val safeSquares = setOf(0, 8, 17, 25, 34, 42, 51, 59)
 
-fun newLocalGame(playerName: String, board: BoardType): LocalGameState {
+fun newLocalGame(
+    playerName: String,
+    board: BoardType,
+    avatarKey: String = "🎲",
+    avatarUrl: String? = null,
+): LocalGameState {
     val names = listOf(
         playerName.trim().take(20).ifBlank { "Tú" },
         "Luna",
@@ -66,6 +73,8 @@ fun newLocalGame(playerName: String, board: BoardType): LocalGameState {
                 name = name,
                 isBot = seat != 0,
                 pieces = List(PIECES_PER_PLAYER) { -1 },
+                avatarKey = if (seat == 0) avatarKey else playerAvatarOptions[(seat + 1) % playerAvatarOptions.size],
+                avatarUrl = avatarUrl.takeIf { seat == 0 },
             )
         },
     )

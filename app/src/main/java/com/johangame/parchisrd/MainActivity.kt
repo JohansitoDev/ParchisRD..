@@ -1,9 +1,16 @@
 package com.johangame.parchisrd
 
+import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Canvas
@@ -26,8 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,21 +66,30 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import com.google.firebase.FirebaseApp
+import com.google.firebase.messaging.FirebaseMessaging
+import com.johangame.parchisrd.notifications.PushTokenStore
 import com.johangame.parchisrd.data.SupabaseRepository
 import com.johangame.parchisrd.game.DiceFace
 import com.johangame.parchisrd.game.LocalGameScreen
 import com.johangame.parchisrd.game.ParchisGameBoard
+import com.johangame.parchisrd.game.PlayerAvatar
 import com.johangame.parchisrd.model.BoardType
 import com.johangame.parchisrd.model.LocalPlayer
 import com.johangame.parchisrd.model.LocalGameState
 import com.johangame.parchisrd.model.PIECE_FINISHED
+import com.johangame.parchisrd.model.PlayerProfile
+import com.johangame.parchisrd.model.RoomPlayer
 import com.johangame.parchisrd.model.RoomSnapshot
 import com.johangame.parchisrd.model.TRACK_SQUARES
 import com.johangame.parchisrd.model.legalPieceIndices
+import com.johangame.parchisrd.model.normalizeE164PhoneNumber
 import com.johangame.parchisrd.model.newLocalGame
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
@@ -96,6 +112,7 @@ internal enum class AccountMode {
 private enum class AppRoute {
     SPLASH,
     AUTH,
+    PROFILE,
     HOME,
     LOCAL_GAME,
 }
@@ -137,9 +154,17 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
     val repository = remember { SupabaseRepository() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
     var playerName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var phoneNumber by remember { mutableStateOf("") }
+    var phoneOtp by remember { mutableStateOf("") }
+    var phoneOtpSent by remember { mutableStateOf(false) }
+    var verifiedPhoneNumber by remember { mutableStateOf<String?>(null) }
+    var profile by remember { mutableStateOf<PlayerProfile?>(null) }
     var authMessage by remember { mutableStateOf<String?>(null) }
     var authLoading by remember { mutableStateOf(false) }
     var authMode by remember { mutableStateOf(AccountMode.SIGN_IN) }
@@ -150,7 +175,63 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
     var room by remember { mutableStateOf<RoomSnapshot?>(null) }
     var loading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var inviteStatus by remember { mutableStateOf<String?>(null) }
     var pendingInviteCode by remember { mutableStateOf(initialInviteCode) }
+
+    fun persistPushToken(token: String) {
+        scope.launch {
+            try {
+                repository.savePushToken(token)
+            } catch (error: Exception) {
+                errorMessage = error.message
+                    ?: "No se pudo registrar este dispositivo para notificaciones."
+            }
+        }
+    }
+
+    DisposableEffect(context) {
+        val tokenReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context?, intent: Intent?) {
+                val token = intent?.getStringExtra(PushTokenStore.EXTRA_TOKEN)
+                    ?: return
+                persistPushToken(token)
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            tokenReceiver,
+            IntentFilter(PushTokenStore.ACTION_TOKEN_UPDATED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { context.unregisterReceiver(tokenReceiver) }
+    }
+
+    LaunchedEffect(route) {
+        if (
+            route == AppRoute.HOME &&
+            FirebaseApp.getApps(context).isNotEmpty() &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    LaunchedEffect(route, profile?.displayName) {
+        if (route == AppRoute.HOME && FirebaseApp.getApps(context).isNotEmpty()) {
+            FirebaseMessaging.getInstance().register()
+                .addOnSuccessListener {
+                    PushTokenStore.read(context)?.let(::persistPushToken)
+                }
+                .addOnFailureListener { error ->
+                    errorMessage = error.message
+                        ?: "No se pudo registrar este dispositivo para notificaciones."
+                }
+        }
+    }
 
     fun runRoomAction(action: suspend () -> RoomSnapshot) {
         scope.launch {
@@ -178,9 +259,14 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
             authMessage = null
             try {
                 if (action()) {
-                    playerName = name.trim().take(20).ifBlank { "Jugador" }
+                    val loadedProfile = repository.loadPlayerProfile()
+                    profile = loadedProfile
+                    playerName = loadedProfile?.displayName
+                        ?: name.trim().take(20).ifBlank { "Jugador" }
                     password = ""
-                    route = AppRoute.HOME
+                    phoneOtpSent = false
+                    phoneOtp = ""
+                    route = if (loadedProfile == null) AppRoute.PROFILE else AppRoute.HOME
                 } else {
                     authMessage = confirmationMessage
                         ?: "No se pudo completar el acceso. Inténtalo de nuevo."
@@ -189,6 +275,61 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
                 throw cancelled
             } catch (error: Exception) {
                 authMessage = error.message ?: "No se pudo iniciar sesión."
+            } finally {
+                authLoading = false
+            }
+        }
+    }
+
+    fun requestWhatsAppCode() {
+        val normalizedPhone = normalizeE164PhoneNumber(phoneNumber)
+        if (normalizedPhone == null) {
+            authMessage = "Usa el formato internacional, por ejemplo +1 809 555 1234."
+            return
+        }
+        scope.launch {
+            authLoading = true
+            authMessage = null
+            try {
+                repository.requestWhatsAppOtp(normalizedPhone)
+                phoneNumber = normalizedPhone
+                phoneOtp = ""
+                phoneOtpSent = true
+                authMessage = "Código enviado por WhatsApp. Revisa tus mensajes."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                authMessage = error.message ?: "No se pudo enviar el código por WhatsApp."
+            } finally {
+                authLoading = false
+            }
+        }
+    }
+
+    fun savePlayerProfile(
+        name: String,
+        avatarKey: String,
+        avatarPath: String?,
+        photoBytes: ByteArray?,
+    ) {
+        scope.launch {
+            authLoading = true
+            authMessage = null
+            try {
+                val savedProfile = repository.savePlayerProfile(
+                    displayName = name,
+                    avatarKey = avatarKey,
+                    existingAvatarPath = avatarPath,
+                    photoBytes = photoBytes,
+                    verifiedPhoneNumber = verifiedPhoneNumber,
+                )
+                profile = savedProfile
+                playerName = savedProfile.displayName
+                route = AppRoute.HOME
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                authMessage = error.message ?: "No se pudo guardar el perfil."
             } finally {
                 authLoading = false
             }
@@ -254,6 +395,15 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
                     onEmailChange = { email = it },
                     password = password,
                     onPasswordChange = { password = it },
+                    phoneNumber = phoneNumber,
+                    onPhoneNumberChange = {
+                        phoneNumber = it
+                        phoneOtp = ""
+                        phoneOtpSent = false
+                    },
+                    phoneOtp = phoneOtp,
+                    onPhoneOtpChange = { phoneOtp = it },
+                    phoneOtpSent = phoneOtpSent,
                     loading = authLoading,
                     message = authMessage,
                     onModeChange = {
@@ -277,11 +427,37 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
                             confirmationMessage = "Cuenta creada. Confirma tu correo y luego inicia sesión.",
                         )
                     },
-                    onGuest = {
-                        playerName = "Invitado"
-                        authMessage = null
-                        route = AppRoute.HOME
+                    onRequestPhoneOtp = ::requestWhatsAppCode,
+                    onVerifyPhoneOtp = {
+                        val normalizedPhone = normalizeE164PhoneNumber(phoneNumber)
+                        if (normalizedPhone != null) {
+                            runAuthAction(
+                                name = "Jugador",
+                                action = {
+                                    repository.verifyWhatsAppOtp(normalizedPhone, phoneOtp)
+                                    verifiedPhoneNumber = normalizedPhone
+                                    true
+                                },
+                            )
+                        }
                     },
+                    onGuest = {
+                        runAuthAction(
+                            name = "Invitado",
+                            action = {
+                                repository.continueAsGuest()
+                                true
+                            },
+                        )
+                    },
+                )
+                route == AppRoute.PROFILE -> ProfileScreen(
+                    initialName = playerName,
+                    initialProfile = profile,
+                    loading = authLoading,
+                    errorMessage = authMessage,
+                    onSave = ::savePlayerProfile,
+                    onCancel = { route = AppRoute.HOME },
                 )
                 localGame != null -> LocalGameScreen(
                     state = checkNotNull(localGame),
@@ -293,7 +469,8 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
                 )
                 currentRoom == null -> HomeScreen(
                     playerName = playerName,
-                    onPlayerNameChange = { playerName = it },
+                    playerProfile = profile,
+                    onEditProfile = { route = AppRoute.PROFILE },
                     selectedBoard = selectedBoard,
                     onBoardSelect = { selectedBoard = it },
                     joinCode = joinCode,
@@ -301,7 +478,12 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
                     loading = loading,
                     errorMessage = errorMessage,
                     onStartLocalGame = {
-                        localGame = newLocalGame(playerName, selectedBoard)
+                        localGame = newLocalGame(
+                            playerName,
+                            selectedBoard,
+                            avatarKey = profile?.avatarKey ?: "🎲",
+                            avatarUrl = profile?.avatarUrl,
+                        )
                         route = AppRoute.LOCAL_GAME
                     },
                     onCreateRoom = {
@@ -345,6 +527,26 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
                     room = currentRoom,
                     loading = loading,
                     errorMessage = errorMessage,
+                    inviteStatus = inviteStatus,
+                    onInviteByPhone = { phone ->
+                        scope.launch {
+                            loading = true
+                            errorMessage = null
+                            inviteStatus = null
+                            try {
+                                val normalizedPhone = normalizeE164PhoneNumber(phone)
+                                    ?: error("Escribe un número internacional válido.")
+                                repository.sendRoomInvitation(currentRoom.room.id, normalizedPhone)
+                                inviteStatus = "Invitación enviada a la cuenta de ese número."
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                errorMessage = error.message ?: "No se pudo enviar la invitación."
+                            } finally {
+                                loading = false
+                            }
+                        }
+                    },
                     onShare = { shareInvite(context, currentRoom.room.inviteCode) },
                     onStart = {
                         runRoomAction {
@@ -361,7 +563,8 @@ private fun ParchisRDApp(initialInviteCode: String?, inviteNonce: Int) {
 @Composable
 private fun HomeScreen(
     playerName: String,
-    onPlayerNameChange: (String) -> Unit,
+    playerProfile: PlayerProfile?,
+    onEditProfile: () -> Unit,
     selectedBoard: BoardType,
     onBoardSelect: (BoardType) -> Unit,
     joinCode: String,
@@ -399,22 +602,23 @@ private fun HomeScreen(
                     fontWeight = FontWeight.Bold,
                     color = ParchisInk,
                 )
+                Text(
+                    "Editar perfil",
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onEditProfile)
+                        .padding(vertical = 3.dp, horizontal = 2.dp),
+                    fontSize = 12.sp,
+                    color = ParchisDarkGreen,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
-            Surface(
-                modifier = Modifier.size(48.dp),
-                shape = CircleShape,
-                color = ParchisYellow,
-                shadowElevation = 3.dp,
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Text(
-                        playerName.firstOrNull()?.uppercase() ?: "J",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Black,
-                        color = ParchisInk,
-                    )
-                }
-            }
+            PlayerAvatar(
+                avatarKey = playerProfile?.avatarKey,
+                avatarUrl = playerProfile?.avatarUrl,
+                modifier = Modifier.clickable(onClick = onEditProfile),
+                size = 48.dp,
+            )
         }
 
         Surface(
@@ -459,15 +663,6 @@ private fun HomeScreen(
             fontWeight = FontWeight.ExtraBold,
             fontSize = 13.sp,
             color = ParchisDarkGreen,
-        )
-
-        OutlinedTextField(
-            value = playerName,
-            onValueChange = { onPlayerNameChange(it.take(20)) },
-            label = { Text("Nombre para la partida") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
         )
 
         Row(
@@ -692,31 +887,85 @@ private fun LobbyScreen(
     room: RoomSnapshot,
     loading: Boolean,
     errorMessage: String?,
+    inviteStatus: String?,
+    onInviteByPhone: (String) -> Unit,
     onShare: () -> Unit,
     onStart: () -> Unit,
     onLeave: () -> Unit,
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+    var invitePhone by remember(room.room.id) { mutableStateOf("") }
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        Text("Sala de parchís", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = ParchisDarkGreen)
-        Text("Código: ${room.room.inviteCode}", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Text("Comparte el código con una persona para jugar 1 contra 1.")
-        PlayfulButton("Invitar por WhatsApp o enlace", onShare, modifier = Modifier.fillMaxWidth())
-        Text("Jugadores (${room.players.size}/2)", fontWeight = FontWeight.Bold, fontSize = 19.sp)
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            modifier = Modifier
+            .widthIn(max = 520.dp)
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            items(room.players.sortedBy { it.seat }) { player ->
-                PlayerRow(player.playerName, player.seat)
+            Text(
+            "Sala de parchís",
+            fontSize = 28.sp,
+            fontWeight = FontWeight.Bold,
+            color = ParchisDarkGreen,
+            textAlign = TextAlign.Center,
+            )
+            Text(
+            "Código: ${room.room.inviteCode}",
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+            )
+            if (room.isHost) {
+                Text(
+                    "Invita a alguien con su número registrado en WhatsApp, o comparte el código.",
+                    textAlign = TextAlign.Center,
+                )
+                OutlinedTextField(
+                    value = invitePhone,
+                    onValueChange = { invitePhone = it },
+                    label = { Text("Número de WhatsApp del invitado") },
+                    placeholder = { Text("+1 809 555 1234") },
+                    singleLine = true,
+                    enabled = !loading,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                )
+                PlayfulButton(
+                    text = if (loading) "Enviando invitación..." else "Enviar invitación push",
+                    onClick = { onInviteByPhone(invitePhone) },
+                    enabled = !loading && normalizeE164PhoneNumber(invitePhone) != null,
+                    modifier = Modifier.fillMaxWidth(),
+                    color = ParchisOrange,
+                )
+                inviteStatus?.let {
+                    Text(
+                        it,
+                        color = ParchisDarkGreen,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
-        }
-        if (room.isHost) {
+            PlayfulButton(
+            text = "Compartir código o enlace",
+            onClick = onShare,
+            enabled = !loading,
+            modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+            "Jugadores (${room.players.size}/2)",
+            fontWeight = FontWeight.Bold,
+            fontSize = 19.sp,
+            )
+            room.players.sortedBy { it.seat }.forEach { player ->
+            PlayerRow(player)
+            }
+            if (room.isHost) {
             PlayfulButton(
                 text = if (loading) "Preparando..." else "Empezar partida",
                 onClick = onStart,
@@ -724,18 +973,26 @@ private fun LobbyScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
             if (room.players.size < 2) {
-                Text("Espera a que se una otra persona para empezar.", fontSize = 14.sp)
+                Text(
+                    "Espera a que se una otra persona para empezar.",
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                )
             }
-        } else {
-            Text("Esperando a que quien creó la sala inicie la partida.")
-        }
-        PlayfulButton(
+            } else {
+            Text(
+                "Esperando a que quien creó la sala inicie la partida.",
+                textAlign = TextAlign.Center,
+            )
+            }
+            PlayfulButton(
             text = "Volver al inicio",
             onClick = onLeave,
             modifier = Modifier.fillMaxWidth(),
             color = ParchisBlue,
-        )
-        errorMessage?.let { ErrorText(it) }
+            )
+            errorMessage?.let { ErrorText(it) }
+        }
     }
 }
 
@@ -760,6 +1017,8 @@ private fun GameScreen(
             name = player.playerName,
             isBot = false,
             pieces = roomState.piecesBySeat[player.seat.toString()] ?: List(4) { -1 },
+            avatarKey = player.avatarKey,
+            avatarUrl = player.avatarUrl,
         )
     }
     val boardState = LocalGameState(
@@ -957,20 +1216,11 @@ private fun PlayerTurnCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(playerColor),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    player.name.firstOrNull()?.uppercase() ?: "J",
-                    color = Color.White,
-                    fontWeight = FontWeight.Black,
-                    fontSize = 16.sp,
-                )
-            }
+            PlayerAvatar(
+                avatarKey = player.avatarKey,
+                avatarUrl = player.avatarUrl,
+                size = 38.dp,
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     player.name,
@@ -1008,8 +1258,9 @@ private fun PlayerTurnCard(
 }
 
 @Composable
-private fun PlayerRow(name: String, seat: Int) {
-    val colors = listOf(ParchisRed, ParchisGreen, ParchisYellow, ParchisBlue)
+private fun PlayerRow(player: RoomPlayer) {
+    val name = player.playerName
+    val seat = player.seat
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -1021,11 +1272,10 @@ private fun PlayerRow(name: String, seat: Int) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Box(
-                Modifier
-                    .size(18.dp)
-                    .clip(CircleShape)
-                    .background(colors[seat.coerceIn(0, 3)]),
+            PlayerAvatar(
+                avatarKey = player.avatarKey,
+                avatarUrl = player.avatarUrl,
+                size = 40.dp,
             )
             Text(name, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.weight(1f))

@@ -196,6 +196,11 @@ fun LocalGameScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
+                            PlayerAvatar(
+                                avatarKey = player.avatarKey,
+                                avatarUrl = player.avatarUrl,
+                                size = 22.dp,
+                            )
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
                                     "${player.pieces.count { it == PIECE_FINISHED }}/4",

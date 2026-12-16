@@ -52,6 +52,11 @@ data class RoomPlayer(
     @SerialName("player_name")
     val playerName: String,
     val seat: Int,
+    @SerialName("avatar_key")
+    val avatarKey: String = "🎲",
+    @SerialName("avatar_path")
+    val avatarPath: String? = null,
+    val avatarUrl: String? = null,
 )
 
 data class RoomSnapshot(
