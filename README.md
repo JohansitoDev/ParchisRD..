@@ -29,4 +29,4 @@ Abre esta carpeta en Android Studio con JDK 17 o posterior. El proyecto incluye 
 
 La compilación se verificó con Android API 37.1 y el APK se abrió en el emulador `Medium_Phone_API_37.0`. El `targetSdk` sigue en API 36.
 
-El proyecto está separado en esta carpeta; los archivos originales de la aplicación decodificada fuera de `parchisRD/` no se modificaron ni se borraron.
+El proyecto Android está organizado directamente en la raíz de este repositorio.
